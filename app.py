@@ -64,8 +64,8 @@ session_defaults = {
     "step": 1,
     "api_key": "",
     "api_key_valid": False,
-    "model_name": "gemini-2.0-flash",
-    "available_models": ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-flash"],
+    "model_name": "gemini-3.8-flash",
+    "available_models": ["gemini-3.8-flash", "gemini-3.5-flash-lite"],
     "api_error": None,
     "case": dict(default_sample["case"]),
     "persona": dict(default_sample["persona"]),
@@ -113,11 +113,8 @@ def validate_api_key(api_key):
 
     test_models = [
         st.session_state.model_name,
-        "gemini-2.0-flash",
-        "gemini-2.5-flash",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-        "gemini-flash"
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
     ]
     unique_models = []
     for m in test_models:
@@ -163,11 +160,8 @@ def generate_content_with_fallback(prompt, system_instruction=None, json_mode=Fa
 
     models_to_try = [
         st.session_state.model_name,
-        "gemini-2.0-flash",
-        "gemini-2.5-flash",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-        "gemini-flash"
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
     ]
     unique_models = []
     for m in models_to_try:
