@@ -14,6 +14,7 @@ class SupportedModelRoutingTests(unittest.TestCase):
         )
         self.assertGreaterEqual(SOURCE.count('"gemini-3.8-flash"'), 3)
         self.assertGreaterEqual(SOURCE.count('"gemini-3.5-flash-lite"'), 3)
+        self.assertNotIn("支援最新 gemini-2.0 / 2.5 / 1.5 系列", SOURCE)
 
     def test_retired_routes_are_absent(self):
         for model in (
