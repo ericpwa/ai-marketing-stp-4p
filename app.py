@@ -222,7 +222,7 @@ with st.sidebar:
         "AI 核心模型 (多模型自動備援)",
         options=st.session_state.available_models,
         index=curr_idx,
-        help="支援最新 gemini-2.0 / 2.5 / 1.5 系列。遇模型不可用時會自動切換備援。"
+        help="支援 gemini-3.8-flash 與 gemini-3.5-flash-lite；遇模型不可用時會自動切換備援。"
     )
     st.session_state.model_name = selected_model
 
