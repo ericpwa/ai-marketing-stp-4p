@@ -62,6 +62,9 @@ def clean_json_string(text):
 # ==========================================
 default_sample = copy.deepcopy(SAMPLE_CASES["collaboration_hub"])
 
+for section in ("positioning", "target_decision"):
+    default_sample[section]["human_confirmed"] = False
+
 session_defaults = {
     "step": 1,
     "api_key": "",
@@ -148,6 +151,9 @@ def _snapshot(data):
         if isinstance(data[k], list) and not all(isinstance(x, dict) for x in data[k]):
             raise ValueError("清單格式錯誤 " + k)
     out = copy.deepcopy({k:data[k] for k in keys})
+    if not isinstance(out["positioning"].get("alternatives",[]),list) or not all(
+            isinstance(x,dict) for x in out["positioning"].get("alternatives",[])):
+        raise ValueError("請檢查替代方案格式")
     if not isinstance(out["case"].get("is_simulated"), bool) or not str(out["case"].get("name") or "").strip():
         raise ValueError("缺少案例名稱或模擬標記")
     if out["revision"].get("is_mock") and not out["case"]["is_simulated"]:
@@ -200,6 +206,8 @@ def _snapshot(data):
 def _exports(data):
     """G3 serialize one snapshot, then independently reopen, recalculate and compare."""
     state = _snapshot(dict(data,document_type="proposal"))
+    if state["positioning"].get("needs_review") or state["bmc_summary"].get("needs_review"):
+        raise ValueError("請回到第 4、6 步重核當前客群的定位與商業模式")
     if not state["revision"].get("saved_at"):
         state["revision"]["saved_at"] = datetime.now().isoformat()
     raw = export_proposal_json(state)
@@ -342,6 +350,7 @@ with st.sidebar:
         st.session_state.api_key = clean_input
         st.session_state.api_error = None
         if clean_input:
+            st.session_state["_resume_key"] = False
             with st.spinner("連線驗證中..."):
                 valid = validate_api_key(clean_input)
                 st.session_state.api_key_valid = valid
@@ -393,7 +402,7 @@ with st.sidebar:
     col_sb1, col_sb2 = st.columns(2)
     with col_sb1:
         if st.button("🔄 載入協作台範例", use_container_width=True):
-            loaded = SAMPLE_CASES["collaboration_hub"]
+            loaded = copy.deepcopy(default_sample)
             for k, val in loaded.items():
                 if isinstance(val, list):
                     st.session_state[k] = [dict(item) if isinstance(item, dict) else item for item in val]
@@ -401,6 +410,8 @@ with st.sidebar:
                     st.session_state[k] = dict(val)
                 else:
                     st.session_state[k] = val
+            for section in ("positioning", "target_decision"):
+                st.session_state[section]["human_confirmed"] = False
             st.session_state.active_avatar_seed = st.session_state.persona["name"]
             st.success("✅ 協作台示範案例已載入！")
             st.rerun()
@@ -411,6 +422,12 @@ with st.sidebar:
                 "users": [], "influencers": [], "decision_makers": "", "purchase_constraints": [],
                 "source_ids": [], "not_generalizable": "", "gaps": [], "unmapped_fields": {}
             }
+            st.session_state.step = 1
+            st.session_state.case.update(id="", name="", is_simulated=True)
+            st.session_state.revision = dict(proposal_id="", version=1, parent_version=None,
+                                             saved_at="", is_mock=False, change_log=[])
+            for field in ("ratings", "sources", "claims"):
+                st.session_state[field] = []
             st.session_state.segments = []
             st.session_state.target_decision = {"selected_segment_id": "", "mode": "conditional", "reason": "", "tradeoffs": "", "change_condition": "", "next_check": "", "human_confirmed": False, "ranking": None}
             st.session_state.positioning = {"need": "", "product_name": "", "value": "", "statement": "", "alternatives": [], "human_confirmed": False, "needs_review": False}
@@ -792,6 +809,10 @@ elif st.session_state.step == 3:
     segments = st.session_state.segments
     ratings = st.session_state.ratings
 
+    if not segments:
+        st.warning("請先在市場區隔建立至少一個客群。")
+        st.stop()
+
     # 1. 權重檢查與調整
     st.markdown("#### ⚖️ 1. 四大條件標準與權重設定")
     w_sum = sum(st.session_state.get(f"crit_w_{i}",c.get("weight",0.0)) for i,c in enumerate(criteria))
@@ -804,6 +825,8 @@ elif st.session_state.step == 3:
             st.error(f"❌ 權重總和錯誤：目前合計 {w_sum:.1f}%，必須嚴格等於 100.0%！")
     with col_w_warn2:
         if st.button("🔄 一鍵校正為 100%"):
+            for i in range(len(criteria)):
+                st.session_state.pop(f"crit_w_{i}", None)
             eq_w = round(100.0 / len(criteria), 1)
             for c in criteria:
                 c["weight"] = eq_w
@@ -927,7 +950,8 @@ elif st.session_state.step == 3:
 
     # 檢測是否有改選客群，若有則觸發 BR08/09 下游重檢警示
     if new_sel_id != tgt.get("selected_segment_id"):
-        st.session_state.positioning["needs_review"] = True
+        tgt["human_confirmed"] = False
+        st.session_state.positioning.update(human_confirmed=False, needs_review=True)
         st.session_state.bmc_summary["needs_review"] = True
         st.toast(f"🔔 已改選目標客群為 {new_sel_id}！已自動標記市場定位 (P) 與 BMC 需重新檢核！", icon="⚠️")
 
@@ -941,7 +965,7 @@ elif st.session_state.step == 3:
         tgt["change_condition"] = st.text_area("改選或重新評估條件 (Change Condition)：", value=tgt.get("change_condition", ""), height=80, placeholder="何種情況下會推翻本次決策？（如 3 個月內註冊轉換率低於 3%）")
         tgt["next_check"] = st.text_input("下一步查核點 (Next Check)：", value=tgt.get("next_check", ""), placeholder="上線 Product Hunt 觀察自發性註冊數")
 
-    tgt["human_confirmed"] = st.checkbox("✅ 我已完整審閱上述評估理由，確認以該客群作為核心目標市場 (human_confirmed=true)", value=tgt.get("human_confirmed", True))
+    tgt["human_confirmed"] = st.checkbox("✅ 我已完整審閱上述評估理由，確認以該客群作為核心目標市場 (human_confirmed=true)", value=tgt.get("human_confirmed", False), key=f"target_checked_{new_sel_id}")
     st.session_state.target_decision = tgt
 
     render_html("<div style='height: 25px;'></div>")
@@ -1066,9 +1090,10 @@ elif st.session_state.step == 4:
             alt["to_verify"] = st.text_input(f"後續驗證重點", value=alt.get("to_verify", ""), key=f"alt_ver_{a_idx}")
             render_html("</div>")
 
-    pos["human_confirmed"] = st.checkbox("✅ 我已審閱並人工確認上述市場定位與替代品差異 (human_confirmed=true)", value=pos.get("human_confirmed", True))
+    pos["human_confirmed"] = st.checkbox("✅ 我已審閱並人工確認上述市場定位與替代品差異 (human_confirmed=true)", value=pos.get("human_confirmed", False), key=f"position_checked_{sel_id}")
     if pos["human_confirmed"]:
         pos["needs_review"] = False
+        pos["segment_id"] = sel_id
     st.session_state.positioning = pos
 
     render_html("<div style='height: 25px;'></div>")
@@ -1234,7 +1259,8 @@ elif st.session_state.step == 6:
     sel_name = sel_segment.get("name", sel_id) if sel_segment else sel_id
 
     # 自動同步 T 與 P 至 BMC
-    bmc["target_segment_id"] = sel_id
+    if bmc.get("target_segment_id") not in (None, "", sel_id):
+        bmc["needs_review"] = True
     bmc["customer_segments"] = bmc.get("customer_segments", f"{sel_name} 之主要決策主管與成員")
     bmc["value_proposition"] = bmc.get("value_proposition", pos.get("value", ""))
 
@@ -1252,6 +1278,12 @@ elif st.session_state.step == 6:
         render_html("</div>")
 
     bmc["other_impacts"] = st.text_input("對商業模式其他格位之衍生影響 (如關鍵夥伴、主要成本)", value=bmc.get("other_impacts", "需串接 Slack/GitHub API；主要成本為雲端運算與 LLM API 推論"))
+    if bmc.get("needs_review"):
+        st.warning("目標客群已更新，請重新核對定位、4P、商業模式與驗證行動。")
+        if st.checkbox("已重新核對本次客群及下游內容", key=f"bmc_checked_{sel_id}"):
+            bmc.update(target_segment_id=sel_id, needs_review=False)
+    else:
+        bmc["target_segment_id"] = sel_id
     st.session_state.bmc_summary = bmc
 
     st.markdown("---")
