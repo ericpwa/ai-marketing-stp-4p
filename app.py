@@ -255,7 +255,11 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("### 🏢 工作區與案例管理")
     st.session_state.case["workspace_id"] = st.text_input("組別工作區代號", value=st.session_state.case.get("workspace_id", "G01"))
-    st.session_state.case["name"] = st.text_input("案例/產品名稱", value=st.session_state.case.get("name", "「協作台」跨部門專案協同平台"))
+    case_rev = st.session_state.get("_case_rev", 0)
+    st.session_state.case["name"] = st.text_input(
+        "案例/產品名稱", value=st.session_state.case.get("name", "「協作台」跨部門專案協同平台"),
+        key=f"case_name_{case_rev}",
+    )
     st.session_state.case["is_simulated"] = st.checkbox("教學模擬案例 (is_simulated=true)", value=st.session_state.case.get("is_simulated", True))
 
     st.markdown("---")
@@ -272,10 +276,15 @@ with st.sidebar:
                 else:
                     st.session_state[k] = val
             st.session_state.active_avatar_seed = st.session_state.persona["name"]
+            st.session_state["_case_rev"] = case_rev + 1
             st.success("✅ 協作台示範案例已載入！")
             st.rerun()
     with col_sb2:
-        if st.button("🗑️ 清空所有欄位", use_container_width=True):
+        if st.button("🗑️ 清空案名與分析草稿", use_container_width=True,
+                     help="保留工作區、評分、來源及版本紀錄。"):
+            st.session_state.case["name"] = ""
+            st.session_state["_case_rev"] = case_rev + 1
+            st.session_state.active_avatar_seed = "user"
             st.session_state.persona = {
                 "id": "PER-01", "name": "", "work_role": "", "context": "", "needs": [], "current_practice": "",
                 "users": [], "influencers": [], "decision_makers": "", "purchase_constraints": [],
@@ -291,13 +300,16 @@ with st.sidebar:
             st.rerun()
 
     # JSON 快照備份還原
-    uploaded_json = st.file_uploader("📂 還原先前儲存的 JSON 提案", type=["json"])
+    uploaded_json = st.file_uploader(
+        "📂 還原先前儲存的 JSON 提案", type=["json"], key=f"restore_case_{case_rev}"
+    )
     if uploaded_json is not None:
         try:
             imported = json.load(uploaded_json)
             for k in ["case", "persona", "segments", "criteria", "ratings", "target_decision", "positioning", "marketing_4p", "bmc_summary", "verification_actions", "sources", "claims", "revision"]:
                 if k in imported:
                     st.session_state[k] = imported[k]
+            st.session_state["_case_rev"] = case_rev + 1
             st.success("🎉 提案快照還原成功！")
             st.rerun()
         except Exception as e:
