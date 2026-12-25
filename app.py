@@ -1,5 +1,7 @@
 import streamlit as st
 import json
+import copy
+import math
 import os
 import re
 import urllib.parse
@@ -58,7 +60,7 @@ def clean_json_string(text):
 # ==========================================
 # 初始化 Session State 狀態變數
 # ==========================================
-default_sample = SAMPLE_CASES["collaboration_hub"]
+default_sample = copy.deepcopy(SAMPLE_CASES["collaboration_hub"])
 
 session_defaults = {
     "step": 1,
@@ -90,6 +92,126 @@ for k, v in session_defaults.items():
 # ==========================================
 # Google GenAI 客戶端與多模型自動備援 (BYOK)
 # ==========================================
+def _pairs(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj or not key.strip():
+            raise ValueError("重複或空白欄位")
+        obj[key] = value
+    return obj
+
+
+def _load(text):
+    data = json.loads(text, object_pairs_hook=_pairs)
+    json.dumps(data, allow_nan=False)
+    return data
+
+
+def _ai(text, kind):
+    data = _load(text)
+    if kind in ("segments", "actions"):
+        if not isinstance(data, list) or len(data) < 3 or not all(isinstance(x, dict) for x in data):
+            raise ValueError("請提供至少三筆結構化資料")
+        if kind == "segments":
+            _ids(data)
+            if not all(isinstance(x.get("name"), str) and x["name"].strip() for x in data):
+                raise ValueError("缺少區隔名稱")
+        elif not all(x.get("owner") and x.get("threshold") and x.get("due") for x in data):
+            raise ValueError("驗證行動缺乏負責人、門檻或日期")
+    elif not isinstance(data, dict) or not data:
+        raise ValueError("不完整的 AI 回應")
+    elif kind == "4p" and not all(isinstance(data.get(k), dict) and data[k] for k in ("product","price","place","promotion")):
+        raise ValueError("4P 缺項")
+    elif kind == "position" and (not data.get("statement") or not isinstance(data.get("alternatives"), list)
+                                or len(data["alternatives"]) < 2 or not all(isinstance(x, dict) for x in data["alternatives"])):
+        raise ValueError("缺少定位或替代方案")
+    elif kind == "persona" and not isinstance(data.get("name"), str):
+        raise ValueError("人物誌缺少姓名")
+    return data
+
+
+def _ids(rows):
+    ids = [x.get("id") for x in rows]
+    if not ids or not all(isinstance(x, str) and x.strip() == x and x for x in ids) or len(set(ids)) != len(ids):
+        raise ValueError("代碼空白或重複")
+    return ids
+
+
+def _snapshot(data):
+    """G1 validate before touching session. G2 recalculate; never trust a supplied rank."""
+    if not isinstance(data, dict) or data.get("document_type") != "proposal":
+        raise ValueError("提案格式錯誤")
+    keys = list(default_sample)
+    for k in keys:
+        if not isinstance(data.get(k), type(default_sample[k])):
+            raise ValueError("缺少或無效的欄位 " + k)
+        if isinstance(data[k], list) and not all(isinstance(x, dict) for x in data[k]):
+            raise ValueError("清單格式錯誤 " + k)
+    out = copy.deepcopy({k:data[k] for k in keys})
+    if not isinstance(out["case"].get("is_simulated"), bool) or not str(out["case"].get("name") or "").strip():
+        raise ValueError("缺少案例名稱或模擬標記")
+    if out["revision"].get("is_mock") and not out["case"]["is_simulated"]:
+        raise ValueError("請勿將模擬版本標為真實案例")
+    if type(out["revision"].get("version")) is not int or not isinstance(out["revision"].get("change_log"),list):
+        raise ValueError("版本不明")
+    for k in ("product","price","place","promotion"):
+        if not isinstance(out["marketing_4p"].get(k),dict):
+            raise ValueError("4P 結構不完整")
+    for key in ("needs","users","influencers","purchase_constraints"):
+        field = out["persona"].get(key, [])
+        if not isinstance(field,list) or not all(isinstance(x,str) for x in field):
+            raise ValueError("請檢查人物誌欄位 " + key)
+    segs, criteria = out["segments"], out["criteria"]
+    ids, dims = _ids(segs), _ids(criteria)
+    if not all(isinstance(x.get("name"), str) and x["name"].strip() for x in segs+criteria):
+        raise ValueError("區隔或準則名稱空白")
+    weights = [c.get("weight") for c in criteria]
+    if not all(type(v) in (int,float) and 0 <= v <= 100 for v in weights) or not math.isclose(sum(weights),100,abs_tol=0.0001):
+        raise ValueError("權重總和必須是 100%")
+    scores = {}
+    for r in out["ratings"]:
+        key = (r["segment_id"],r["criterion_id"])
+        v = r["score"]
+        if key in scores or key[0] not in ids or key[1] not in dims or (v is not None and (type(v) is not int or not 1 <= v <= 5)):
+            raise ValueError("評分重複、越界或對應過期，請回到目標決策核對")
+        scores[key] = v
+    tgt = out["target_decision"]
+    selected = tgt.get("selected_segment_id")
+    if selected and selected not in ids:
+        raise ValueError("請重新指定目標客群")
+    for section,key in (("positioning","segment_id"),("bmc_summary","target_segment_id")):
+        if out[section].get(key) and out[section][key] != selected:
+            raise ValueError("定位或 BMC 與選定客群不一致")
+    if len(scores) != len(ids)*len(dims) or None in scores.values():
+        tgt.update(mode="conditional",ranking=None)
+    else:
+        rank = [dict(segment_id=row["id"], segment_name=row["name"],
+                     weighted_score=round(sum((c["weight"]/100)*scores[row["id"],c["id"]] for c in criteria),2))
+                for row in segs]
+        rank.sort(key=lambda x:-x["weighted_score"])
+        for i,x in enumerate(rank,1):
+            x["rank"]=i
+        tgt.update(mode="complete",ranking=rank)
+    if tgt.get("ranking") != data["target_decision"].get("ranking"):
+        tgt["human_confirmed"]=False
+    return out
+
+
+def _exports(data):
+    """G3 serialize one snapshot, then independently reopen, recalculate and compare."""
+    state = _snapshot(dict(data,document_type="proposal"))
+    if not state["revision"].get("saved_at"):
+        state["revision"]["saved_at"] = datetime.now().isoformat()
+    raw = export_proposal_json(state)
+    reopened = _snapshot(_load(raw))
+    report = export_proposal_markdown(reopened)
+    digest = compute_sha256(raw)
+    if (export_proposal_json(reopened) != raw or report != export_proposal_markdown(state)
+            or f'export_snapshot_sha256: "{digest}"' not in report.split("---",2)[1]):
+        raise ValueError("版本重測不一致，禁止下載")
+    return report,raw,digest
+
+
 def get_gemini_client(api_key):
     try:
         from google import genai
@@ -148,6 +270,8 @@ def validate_api_key(api_key):
     return False
 
 def generate_content_with_fallback(prompt, system_instruction=None, json_mode=False):
+    if st.session_state.get("offline_review", True) or not st.session_state.api_key_valid:
+        raise ValueError("手動審查不呼叫 AI。請使用手動欄位。")
     client = get_gemini_client(st.session_state.api_key)
     if not client:
         raise Exception("Gemini Client 初始化失敗，請檢查金鑰")
@@ -200,15 +324,21 @@ render_html("<p class='sub-title'>專為行銷人、產品經理與創業團隊�
 # ==========================================
 with st.sidebar:
     st.markdown("### 🔑 金鑰與防護 (BYOK)")
+    manual = st.checkbox("手動審查模式（不呼叫模型）", value=True, key="offline_review")
     api_key_input = st.text_input(
-        "輸入 Google Gemini API Key",
+        disabled=manual,
+        label="輸入 Google Gemini API Key",
         value=st.session_state.api_key,
         type="password",
         help="0 成本防護：金鑰僅保存在當前瀏覽器會話中，直接向 Google API 請求，絕不留存於第三方伺服器。"
     )
 
     clean_input = api_key_input.strip().strip("'").strip('"')
-    if clean_input != st.session_state.api_key:
+    if manual:
+        st.session_state.api_key_valid = False
+        st.session_state["_resume_key"] = True
+    if not manual and (clean_input != st.session_state.api_key or
+                       (clean_input and st.session_state.pop("_resume_key", False))):
         st.session_state.api_key = clean_input
         st.session_state.api_error = None
         if clean_input:
@@ -294,19 +424,31 @@ with st.sidebar:
     uploaded_json = st.file_uploader("📂 還原先前儲存的 JSON 提案", type=["json"])
     if uploaded_json is not None:
         try:
-            imported = json.load(uploaded_json)
+            payload = uploaded_json.getvalue().decode("utf-8-sig")
+            marker = compute_sha256(payload)
+            if marker == st.session_state.get("applied_snapshot"):
+                raise StopIteration
+            imported = _snapshot(_load(payload))
+            _exports(imported)
+            for key in ("target_decision","positioning"):
+                imported[key]["human_confirmed"] = False
+            st.session_state["applied_snapshot"] = marker
             for k in ["case", "persona", "segments", "criteria", "ratings", "target_decision", "positioning", "marketing_4p", "bmc_summary", "verification_actions", "sources", "claims", "revision"]:
                 if k in imported:
                     st.session_state[k] = imported[k]
             st.success("🎉 提案快照還原成功！")
             st.rerun()
-        except Exception as e:
-            st.error(f"還原失敗：{str(e)}")
+        except StopIteration:
+            st.caption("已套用此快照。移除上傳檔後可重新載入。")
+        except Exception:
+            st.error("G1 已攔截無效快照。請檢查案例、版本、權重、客群與評分，原資料維持不變。")
+    else:
+        st.session_state.pop("applied_snapshot", None)
 
 # ==========================================
 # 門禁檢查：未輸入有效金鑰時的主畫面提示
 # ==========================================
-if not st.session_state.api_key_valid:
+if not manual and not st.session_state.api_key_valid:
     render_html(
         """
         <div class="glass-card">
@@ -500,7 +642,7 @@ if st.session_state.step == 1:
                         try:
                             res_json = generate_content_with_fallback(p_prompt, json_mode=True)
                             cleaned = clean_json_string(res_json)
-                            extracted = json.loads(cleaned)
+                            extracted = _ai(cleaned, "persona")
                             for k in ["name", "work_role", "context", "needs", "current_practice", "users", "influencers", "decision_makers", "purchase_constraints", "not_generalizable"]:
                                 if k in extracted:
                                     st.session_state.persona[k] = extracted[k]
@@ -558,9 +700,13 @@ elif st.session_state.step == 2:
                 try:
                     res_raw = generate_content_with_fallback(seg_prompt, json_mode=True)
                     cleaned = clean_json_string(res_raw)
-                    new_segs = json.loads(cleaned)
+                    new_segs = _ai(cleaned, "segments")
                     if isinstance(new_segs, list) and len(new_segs) >= 3:
                         st.session_state.segments = new_segs
+                        st.session_state.ratings = []
+                        st.session_state.target_decision.update(ranking=None, human_confirmed=False)
+                        st.session_state.positioning.update(human_confirmed=False, needs_review=True)
+                        st.session_state.bmc_summary["needs_review"] = True
                         # 同步加入主張台帳 (BR04: AI 生成標為 inference, pending)
                         for s in new_segs:
                             st.session_state.claims.append({
@@ -603,7 +749,7 @@ elif st.session_state.step == 2:
     col_add_s, col_del_s = st.columns([1, 1])
     with col_add_s:
         if st.button("➕ 手動新增一個區隔"):
-            new_id = f"S{len(segments)+1}"
+            new_id = next(f"S{i}" for i in range(1,len(segments)+2) if f"S{i}" not in {x["id"] for x in segments})
             segments.append({
                 "id": new_id, "name": f"新區隔 {new_id}", "dimension": "特徵維度", "inclusion": "符合資格",
                 "exclusion": "排除特徵", "needs_context": "核心痛點情境", "buying_roles": "採購角色",
@@ -648,7 +794,7 @@ elif st.session_state.step == 3:
 
     # 1. 權重檢查與調整
     st.markdown("#### ⚖️ 1. 四大條件標準與權重設定")
-    w_sum = sum(c.get("weight", 0.0) for c in criteria)
+    w_sum = sum(st.session_state.get(f"crit_w_{i}",c.get("weight",0.0)) for i,c in enumerate(criteria))
 
     col_w_warn1, col_w_warn2 = st.columns([3, 1])
     with col_w_warn1:
@@ -678,12 +824,14 @@ elif st.session_state.step == 3:
     st.markdown("#### 📋 2. 客群評分矩陣 (1~5 分 或 資料不足 null)")
 
     # 確保 ratings 矩陣覆蓋所有 segments x criteria
+    ratings = [r for r in ratings if r["segment_id"] in {x["id"] for x in segments}
+               and r["criterion_id"] in {x["id"] for x in criteria}]
     existing_map = {(r["segment_id"], r["criterion_id"]): r for r in ratings}
     for s in segments:
         for c in criteria:
             key = (s["id"], c["id"])
             if key not in existing_map:
-                ratings.append({"segment_id": s["id"], "criterion_id": c["id"], "score": 3, "reason": "預設評估", "source_ids": ["SRC-01"]})
+                ratings.append({"segment_id": s["id"], "criterion_id": c["id"], "score": None, "reason": "待評估", "source_ids": []})
     st.session_state.ratings = ratings
 
     # 矩陣評分表格
@@ -863,11 +1011,12 @@ elif st.session_state.step == 4:
                 try:
                     res_raw = generate_content_with_fallback(p_prompt, json_mode=True)
                     cleaned = clean_json_string(res_raw)
-                    p_data = json.loads(cleaned)
+                    p_data = _ai(cleaned, "position")
                     for k in ["need", "product_name", "value", "statement", "alternatives"]:
                         if k in p_data:
                             pos[k] = p_data[k]
-                    pos["needs_review"] = False
+                    pos["human_confirmed"] = False
+                    pos["needs_review"] = True
                     st.session_state.positioning = pos
                     st.success("🎉 定位草稿與替代方案生成成功！")
                     st.rerun()
@@ -996,7 +1145,7 @@ elif st.session_state.step == 5:
                 try:
                     res_raw = generate_content_with_fallback(p4_prompt, json_mode=True)
                     cleaned = clean_json_string(res_raw)
-                    new_4p = json.loads(cleaned)
+                    new_4p = _ai(cleaned, "4p")
                     for k in ["product", "price", "place", "promotion"]:
                         if k in new_4p:
                             four_p[k] = new_4p[k]
@@ -1129,7 +1278,7 @@ elif st.session_state.step == 6:
                 try:
                     res_raw = generate_content_with_fallback(ver_prompt, json_mode=True)
                     cleaned = clean_json_string(res_raw)
-                    new_vers = json.loads(cleaned)
+                    new_vers = _ai(cleaned, "actions")
                     if isinstance(new_vers, list):
                         st.session_state.verification_actions = new_vers[:3]
                         st.success("🎉 3 項驗證行動推演成功！")
@@ -1199,6 +1348,11 @@ elif st.session_state.step == 7:
         change_note = st.text_input("本次修訂紀錄說明 (Change Log)", placeholder="例：調整 S1 區隔納入條件，並補齊 4P 價格分級策略")
     with col_v3:
         if st.button("💾 保存為新版本", type="primary", use_container_width=True):
+            try:
+                _exports({k:st.session_state[k] for k in default_sample})
+            except Exception:
+                st.error("版本未通過檢查，請核對下方攔截訊息。")
+                st.stop()
             old_ver = rev.get("version", 1)
             new_ver = old_ver + 1
             rev["version"] = new_ver
@@ -1230,16 +1384,19 @@ elif st.session_state.step == 7:
         "revision": st.session_state.revision
     }
 
-    md_content = export_proposal_markdown(full_state)
-    json_content = export_proposal_json(full_state)
-    canonical_sha = compute_sha256(json_content)
+    try:
+        md_content, json_content, canonical_sha = _exports(full_state)
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
+        st.error("暫停匯出，請由上方步驟修正。" + (str(exc) if type(exc) is ValueError else "結構不完整"))
+        st.stop()
+    st.caption("G1 提案結構 ✓　G2 重新計算 ✓　G3 快照讀回 ✓　此為待審草稿，請另行核對事實與授權。")
 
     render_html(
         f"""
         <div style="background:rgba(22,30,46,0.6); border:1px dashed #8b5cf6; border-radius:12px; padding:14px; margin-bottom:18px;">
             <b style="color:#c084fc;">🔒 快照一致性校驗指紋 (Canonical SHA-256)：</b>
             <code style="color:#f8fafc; font-size:0.85rem;">{canonical_sha}</code>
-            <div style="color:#94a3b8; font-size:0.8rem; margin-top:4px;">Markdown 與 JSON 匯出檔均帶有此相同雜湊碼，確保內容完全同一，杜絕版本錯亂。</div>
+            <div style="color:#94a3b8; font-size:0.8rem; margin-top:4px;">此為 JSON 檔的 SHA-256，亦記錄於 Markdown 檔頭，供下載後比對。</div>
         </div>
         """
     )
