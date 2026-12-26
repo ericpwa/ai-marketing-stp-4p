@@ -225,60 +225,22 @@ def get_gemini_client(api_key):
         from google import genai
         clean_key = api_key.strip().strip("'").strip('"')
         return genai.Client(api_key=clean_key)
-    except Exception as e:
-        st.session_state.api_error = f"載入 Google GenAI SDK 失敗: {str(e)}"
+    except Exception:
+        st.session_state.api_error = "無法建立模型連線。請確認服務設定。"
         return None
 
-def validate_api_key(api_key):
-    if not api_key:
-        return False
-    clean_key = api_key.strip().strip("'").strip('"')
-    if not clean_key:
-        st.session_state.api_error = "金鑰不可為空白"
-        return False
 
-    client = get_gemini_client(clean_key)
-    if not client:
-        return False
+def reset_consent():
+    st.session_state["allow_ai"] = False
+    st.session_state["api_key_valid"] = False
+    if st.session_state.get("offline_review", True):
+        st.session_state["marketing_key"] = ""
+        st.session_state["api_key"] = ""
 
-    test_models = [
-        st.session_state.model_name,
-        "gemini-2.0-flash",
-        "gemini-2.5-flash",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-        "gemini-flash"
-    ]
-    unique_models = []
-    for m in test_models:
-        if m not in unique_models:
-            unique_models.append(m)
-
-    last_err = None
-    for model in unique_models:
-        try:
-            client.models.generate_content(
-                model=model,
-                contents="PING"
-            )
-            st.session_state.model_name = model
-            st.session_state.api_error = None
-            return True
-        except Exception as e:
-            last_err = e
-            continue
-
-    err_str = str(last_err)
-    if "API_KEY_INVALID" in err_str or "API key not valid" in err_str:
-        st.session_state.api_error = "API Key 無效，請檢查是否複製完整或包含多餘空格。"
-    elif "RESOURCE_EXHAUSTED" in err_str or "429" in err_str:
-        st.session_state.api_error = "此 API Key 配額已滿或觸發頻率限制，請稍候重試。"
-    else:
-        st.session_state.api_error = f"驗證失敗: {err_str}"
-    return False
 
 def generate_content_with_fallback(prompt, system_instruction=None, json_mode=False):
-    if st.session_state.get("offline_review", True) or not st.session_state.api_key_valid:
+    if (st.session_state.get("offline_review", True) or not st.session_state.get("allow_ai", False)
+            or not st.session_state.api_key_valid or not st.session_state.api_key):
         raise ValueError("手動審查不呼叫 AI。請使用手動欄位。")
     client = get_gemini_client(st.session_state.api_key)
     if not client:
@@ -306,20 +268,22 @@ def generate_content_with_fallback(prompt, system_instruction=None, json_mode=Fa
         if m not in unique_models:
             unique_models.append(m)
 
-    last_error = None
     for model in unique_models:
         try:
             kwargs = {"model": model, "contents": prompt}
             if config:
                 kwargs["config"] = config
             response = client.models.generate_content(**kwargs)
-            st.session_state.model_name = model
-            return response.text
-        except Exception as e:
-            last_error = e
-            continue
-
-    raise last_error if last_error else Exception("所有備援模型均無法連線")
+        except Exception as exc:
+            # Only switch models when the requested model is unavailable.
+            if str(getattr(exc, "code", "")) == "404":
+                continue
+            raise RuntimeError("模型未完成請求。請檢查金鑰、服務狀態與用量。") from None
+        if not isinstance(response.text, str) or not response.text.strip():
+            raise ValueError("模型未提供可用文字。請檢查來源。")
+        st.session_state.model_name = model
+        return response.text
+    raise RuntimeError("找不到可用模型，請切回手動審查。")
 
 # ==========================================
 # 頂部 Header 與 標題
@@ -332,34 +296,18 @@ render_html("<p class='sub-title'>專為行銷人、產品經理與創業團隊�
 # ==========================================
 with st.sidebar:
     st.markdown("### 🔑 金鑰與防護 (BYOK)")
-    manual = st.checkbox("手動審查模式（不呼叫模型）", value=True, key="offline_review")
+    st.caption("DD 2026.12.26｜輸入金鑰不會發送測試請求。")
+    manual = st.checkbox("手動審查模式（不呼叫模型）", value=True, key="offline_review", on_change=reset_consent)
     api_key_input = st.text_input(
-        disabled=manual,
-        label="輸入 Google Gemini API Key",
-        value=st.session_state.api_key,
-        type="password",
-        help="0 成本防護：金鑰僅保存在當前瀏覽器會話中，直接向 Google API 請求，絕不留存於第三方伺服器。"
+        label="輸入 Google Gemini API Key", key="marketing_key", type="password",
+        disabled=manual, on_change=reset_consent, help="僅保留於本次工作階段，切回手動模式會清空。"
     )
-
-    clean_input = api_key_input.strip().strip("'").strip('"')
-    if manual:
-        st.session_state.api_key_valid = False
-        st.session_state["_resume_key"] = True
-    if not manual and (clean_input != st.session_state.api_key or
-                       (clean_input and st.session_state.pop("_resume_key", False))):
-        st.session_state.api_key = clean_input
-        st.session_state.api_error = None
-        if clean_input:
-            st.session_state["_resume_key"] = False
-            with st.spinner("連線驗證中..."):
-                valid = validate_api_key(clean_input)
-                st.session_state.api_key_valid = valid
-                if valid:
-                    st.success("✅ 金鑰驗證通過！")
-                else:
-                    st.error("❌ 金鑰驗證失敗")
-        else:
-            st.session_state.api_key_valid = False
+    clean_input = "" if manual else api_key_input.strip().strip("'").strip('"').strip()
+    allowed = st.checkbox("我了解可能產生費用，允許點選 AI 功能時使用模型",
+                          value=False, key="allow_ai", disabled=manual or not clean_input)
+    st.session_state.api_key = clean_input
+    st.session_state.api_error = None
+    st.session_state.api_key_valid = bool(allowed and not manual and clean_input)
 
     # 模型切換
     curr_idx = st.session_state.available_models.index(st.session_state.model_name) if st.session_state.model_name in st.session_state.available_models else 0
@@ -367,29 +315,15 @@ with st.sidebar:
         "AI 核心模型 (多模型自動備援)",
         options=st.session_state.available_models,
         index=curr_idx,
-        help="支援最新 gemini-2.0 / 2.5 / 1.5 系列。遇模型不可用時會自動切換備援。"
+        help="選單僅供選擇，模型實際可用性由供應商決定。"
     )
     st.session_state.model_name = selected_model
 
-    # 服務狀態
     if st.session_state.api_key_valid:
-        render_html("<div style='color:#10b981; font-weight:bold; margin-bottom:12px;'>● 服務狀態：已啟用 (Active)</div>")
+        st.warning("已允許點選 AI 功能時送出請求。尚未驗證金鑰或額度。找不到所選模型時可能切換模型。")
     else:
-        render_html("<div style='color:#ef4444; font-weight:bold; margin-bottom:12px;'>● 服務狀態：未啟用 (Key Required)</div>")
-        if st.session_state.api_error:
-            render_html(f"<div style='background:rgba(239,68,68,0.15); border:1px solid rgba(239,68,68,0.4); border-radius:8px; padding:10px; font-size:0.82rem; color:#fca5a5; margin-bottom:12px;'><b>原因：</b><br>{st.session_state.api_error}</div>")
-
-    with st.expander("❓ 如何取得免費的 Gemini API Key？"):
-        st.markdown(
-            """
-            1. 前往 👉 [Google AI Studio](https://aistudio.google.com/)。
-            2. 使用您的 **Google 帳號** 登入。
-            3. 點擊 **"Get API Key"** -> **"Create API Key"**。
-            4. 複製金鑰並貼於上方輸入框。
-            
-            *提示：個人免費帳號即可獲得高額免費推論配額，完全無需綁定信用卡！*
-            """
-        )
+        st.info("生成已關閉。手動模式可使用全部七個步驟。")
+    st.markdown("[Google AI Studio 金鑰管理](https://aistudio.google.com/app/apikey)")
 
     st.markdown("---")
     st.markdown("### 🏢 工作區與案例管理")
@@ -466,23 +400,7 @@ with st.sidebar:
 # 門禁檢查：未輸入有效金鑰時的主畫面提示
 # ==========================================
 if not manual and not st.session_state.api_key_valid:
-    render_html(
-        """
-        <div class="glass-card">
-            <h3 style="color:#a78bfa; margin-top:0;">👋 歡迎使用 AI 市場定位分析師 (STP & 4P)！</h3>
-            <p style="color:#cbd5e1; font-size:1.05rem; line-height:1.6;">
-                本工具支援行銷實戰與教學應用，具備 <b>目標人物誌 (Persona) ➔ 市場區隔 (S) ➔ 目標市場評估 (T) ➔ 市場定位與價值主張 (P) ➔ 行銷 4P 組合 ➔ BMC 商業模式與驗證行動</b> 完整閉環推演流程。
-            </p>
-            <div style="background:rgba(139,92,246,0.12); border-left:4px solid #8b5cf6; border-radius:10px; padding:16px; margin:20px 0;">
-                <b style="color:#c084fc; font-size:1.05rem;">🔒 0 成本 BYOK (Bring Your Own Key) 防護保障：</b><br>
-                <span style="color:#cbd5e1; font-size:0.95rem;">
-                為了讓工具可完全自由發布給學員與同仁使用，我們採用 <b>BYOK 模式</b>。您的 API Key 僅會儲存在個人瀏覽器當前 Session 中，直接呼叫 Google Gemini 官方服務，<b>完全不會消耗開發者個人額度或費用</b>，安全無虞！
-                </span>
-            </div>
-            <p style="color:#94a3b8;">👉 請至<b>左側選單</b>輸入您的 Google Gemini API Key。若無金鑰，可展開左側教學 1 分鐘免費申請。</p>
-        </div>
-        """
-    )
+    st.info("如需使用 AI 功能，請輸入個人金鑰並確認費用。也可隨時切回手動審查。")
     st.stop()
 
 # ==========================================
